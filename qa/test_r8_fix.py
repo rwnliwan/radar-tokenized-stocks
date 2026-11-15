@@ -265,8 +265,13 @@ def main():
         if "FROM por_feeds" in sql:
             return []
         if "FROM pools p JOIN snapshots" in sql:
-            return [{"dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0},
-                    {"dex": "orca", "price_usd": 110.0, "reserve_usd": 200000.0}]
+            # Fix #3 (2026-11-15): batched loads return rows tagged
+            # with their ticker_id; the MAX fallback returns args[0].
+            tag = "TSLAx" if "IN (" in sql else (args[0] if args else None)
+            return [{"ticker_id": tag, "dex": "raydium", "price_usd": 100.0,
+                     "reserve_usd": 200000.0},
+                    {"ticker_id": tag, "dex": "orca", "price_usd": 110.0,
+                     "reserve_usd": 200000.0}]
         if "FROM perp_snapshots" in sql:
             return []  # F1/F3 build 2026-11-13: no perp rows in this stub
         raise AssertionError(f"unexpected SQL: {sql[:80]}")
@@ -302,7 +307,10 @@ def main():
                 return [{"age_hours": None,
                          "last_update_ts": _ts(120, now, future=True)}]
             if "FROM pools p JOIN snapshots" in sql:
-                return [{"dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0}]
+                # Fix #3 (2026-11-15): batched loads return rows tagged
+                # with their ticker_id; the MAX fallback returns args[0].
+                tag = "TSLAx" if "IN (" in sql else (args[0] if args else None)
+                return [{"ticker_id": tag, "dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0}]
             if "FROM perp_snapshots" in sql:
                 return []  # F1/F3 build 2026-11-13: no perp rows in this stub
             raise AssertionError(f"unexpected SQL: {sql[:80]}")
@@ -532,8 +540,13 @@ def main():
         if "FROM por_feeds" in sql:
             return []
         if "FROM pools p JOIN snapshots" in sql:
-            return [{"dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0},
-                    {"dex": "orca", "price_usd": 110.0, "reserve_usd": 200000.0}]
+            # Fix #3 (2026-11-15): batched loads return rows tagged
+            # with their ticker_id; the MAX fallback returns args[0].
+            tag = "TSLAx" if "IN (" in sql else (args[0] if args else None)
+            return [{"ticker_id": tag, "dex": "raydium", "price_usd": 100.0,
+                     "reserve_usd": 200000.0},
+                    {"ticker_id": tag, "dex": "orca", "price_usd": 110.0,
+                     "reserve_usd": 200000.0}]
         if "FROM perp_snapshots" in sql:
             return []  # F1/F3 build 2026-11-13: no perp rows in this stub
         raise AssertionError(f"unexpected SQL: {sql[:80]}")

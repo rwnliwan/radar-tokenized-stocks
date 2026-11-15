@@ -35,6 +35,10 @@ notes below):
   only when the market is open. The deviation is computed live from
   perp_snapshots.perp_px and the deviations dw — the same formula as
   api/worker.js perp_dev_pct. No stored perp-deviation column exists.
+  RACE FIX 2026-11-14 (F5-BACKTEST.md §3.3): the perp leg is anchored
+  to the SAME cycle as the dw (latest perp snapshot at-or-before the
+  deviations ts, the same rule as qa/f5_audit.py perp_dev_series) —
+  a perp snapshot newer than the dev row is never paired with it.
 - F3 exit_high (built 2026-11-13, DESAIN §2.4): deviations.exit_score
   (0-100 scale, exit_score_v2) >= 70, 1x/ticker/24h. M5 rule: fires
   only when exit_score_components >= 3 — a partial score never fires
@@ -994,6 +998,97 @@ def snapshot_redemption_rows():
     return snap
 
 
+def _perp_at_or_before(rows, cycle_ts):
+    """Latest perp row with ts <= cycle_ts, or {} when none qualifies.
+
+    F1 race fix (2026-11-14, F5-BACKTEST.md §3.3): the perp leg is
+    anchored to the SAME cycle as the deviations row — the same
+    "latest perp at-or-before the dev ts" rule qa/f5_audit.py
+    perp_dev_series uses for the replay, so bot and backtest can no
+    longer disagree. A perp snapshot NEWER than the dev row is never
+    returned: a poller commit landing between the deviations read
+    and the perp read used to pair a cycle-N+1 perp with a cycle-N
+    dw (COINx/METAx 13 Nov: -1.01%/-1.12% fired, same-cycle
+    -0.90%/-0.56% would not). When the cycle's own perp row is
+    missing (one failed perp cycle), the latest older row is used —
+    still at-or-before, still within the 15-min freshness gate.
+    cycle_ts None (no deviations row at all): fall back to the
+    newest row, the same fallback shape as S-new-9 for pools — the
+    ticker is dev_stale then, so F1 cannot fire anyway. Pure: no I/O.
+    Unparseable ts rows are skipped (a row that cannot be ordered
+    cannot be proven at-or-before)."""
+    best = None
+    if cycle_ts is None:
+        for r in rows:
+            pts = parse_ts(r.get("ts"))
+            if pts is not None and (best is None or pts > best[0]):
+                best = (pts, r)
+        return best[1] if best else {}
+    target = parse_ts(cycle_ts)
+    if target is None:
+        return {}
+    for r in rows:
+        pts = parse_ts(r.get("ts"))
+        if pts is not None and pts <= target and (best is None or pts > best[0]):
+            best = (pts, r)
+    return best[1] if best else {}
+
+
+def _load_venues_batched(latest, uni):
+    """Venue snapshots for all tickers, one query per DISTINCT anchor ts.
+
+    Fix #3 (2026-11-15, review/FIX-BOT-BATCH-QA.md): the old code ran
+    one ts-anchored venue query PER TICKER (44 queries/pass, ~12.5K
+    rows/pass, 3.51M rows/day). The poller writes a cycle under one
+    batch ts, so the 44 anchors collapse to D distinct ts values
+    (normally D=1) — one query per distinct ts, with the tickers
+    sharing it in an IN list (~285 rows per query, same plan shape as
+    the old per-ticker query: ts-seek on idx_snapshots_ts + pools
+    probe). D degrades gracefully: at most ~12 (the 500-row deviations
+    window spans ~57 min), never worse than the old 44 queries.
+
+    The anchor still comes from the SAME `latest` map that produced
+    the `d` each ticker's venues are combined with — frozen at read
+    time, never re-derived in SQL. Re-deriving it (e.g. MAX(ts) per
+    ticker inside the statement) would re-open the S-new-9 race: a
+    poller commit landing between the deviations read and the venue
+    query could pair cycle-N+1 snapshots with cycle-N dw/dev. It
+    would also change semantics for tickers with no row in the
+    500-row window (old code: per-pool MAX fallback; MAX(ts) in SQL:
+    anchor to the stale deviations ts). Tickers with no deviations
+    row are NOT returned here — the caller keeps the UNCHANGED
+    per-pool MAX fallback for them.
+
+    A single-statement VALUES/CTE batch was tested and REJECTED
+    (review/explain_bot_batch.py): on the live planner (no ANALYZE)
+    its plans are the old ts-seek x43 (~12.5K, no saving), a bare
+    SCAN of snapshots, or a full index scan — never the cheap plan.
+    Returns {ticker_id: [snap rows]} for anchored tickers only.
+    """
+    by_ts = {}
+    for u in uni:
+        tid = u["ticker_id"]
+        d = latest.get(tid) or {}
+        mts = d.get("ts")
+        if mts:
+            by_ts.setdefault(mts, []).append(tid)
+    out = {}
+    for mts, tids in by_ts.items():
+        placeholders = ", ".join(["?"] * len(tids))
+        rows = db_query(
+            "SELECT p.ticker_id, p.dex, s.price_usd, s.reserve_usd "
+            "FROM pools p "
+            "JOIN snapshots s ON s.pool_id = p.pool_id "
+            "WHERE p.is_active = 1 "
+            "AND s.reserve_usd >= ? "
+            "AND s.ts = ? "
+            f"AND p.ticker_id IN ({placeholders})",
+            [LIQ_MIN, mts, *tids])
+        for r in rows:
+            out.setdefault(r["ticker_id"], []).append(r)
+    return out
+
+
 def load_live_tickers(red_rows_by_issuer=None, now_utc=None):
     # now_utc is injectable for tests (gap R7 guard stubs a Friday to
     # prove the close field goes True); live callers leave it None.
@@ -1012,18 +1107,24 @@ def load_live_tickers(red_rows_by_issuer=None, now_utc=None):
     for r in rows:
         if r["ticker_id"] not in latest:
             latest[r["ticker_id"]] = r
-    # F1 (perp 3-leg, built 2026-11-13): latest perp snapshot per ticker,
-    # one query (same newest-per-ticker pattern as the deviations rows
-    # above). The poller writes one perp_snapshots row per ticker per
-    # cycle under the same cycle_ts, so the freshest row is the current
-    # cycle's; age is checked per ticker below (perp_fresh).
-    perp_latest = {}
+    # F1 (perp 3-leg, built 2026-11-13): perp snapshots per ticker, one
+    # query. RACE FIX 2026-11-14 (F5-BACKTEST.md §3.3): do NOT take the
+    # newest row per ticker here — the poller writes one perp_snapshots
+    # row per ticker per cycle under the same cycle_ts as the
+    # deviations row, and a commit landing between the two reads used
+    # to pair a cycle-N+1 perp with a cycle-N dw. The per-ticker rows
+    # are kept as a list and _perp_at_or_before picks, in the loop
+    # below, the latest row at-or-before the deviations ts (the same
+    # rule as qa/f5_audit.py perp_dev_series). LIMIT 200 still covers
+    # the window: 10 perp tickers x ~20 cycles (~100 min), while a
+    # fresh dev row is <= 15 min old, so its perp row is at most ~3
+    # cycles back.
+    perp_by_ticker = {}
     prows = db_query(
         "SELECT ticker_id, ts, perp_px, perp_px_source FROM perp_snapshots "
         "ORDER BY ts DESC LIMIT 200")
     for r in prows:
-        if r["ticker_id"] not in perp_latest:
-            perp_latest[r["ticker_id"]] = r
+        perp_by_ticker.setdefault(r["ticker_id"], []).append(r)
     # Snapshot the program-wide rows ONCE before the per-ticker loop.
     # Querying them inside the loop lets a status flip mid-load split
     # one batch: proven 2026-10-25, the first hourly redemption row
@@ -1046,6 +1147,10 @@ def load_live_tickers(red_rows_by_issuer=None, now_utc=None):
             "SELECT age_hours, last_update_ts FROM por_feeds "
             "WHERE issuer = ? ORDER BY checked_at DESC LIMIT 1", [iss])
         por_by_issuer[iss] = por_rows[0] if por_rows else None
+    # Fix #3 (2026-11-15): venue snapshots are loaded ONCE per
+    # distinct anchor ts before the loop (see _load_venues_batched) —
+    # the old per-ticker query inside this loop was 44 queries/pass.
+    venues_by_ticker = _load_venues_batched(latest, uni)
     out = []
     for u in uni:
         tid = u["ticker_id"]
@@ -1056,18 +1161,15 @@ def load_live_tickers(red_rows_by_issuer=None, now_utc=None):
         # the deviations read and the snapshot read mix two cycles
         # (prices from cycle N+1 against dw/dev from cycle N). The
         # poller writes every pool of a cycle under one batch ts, so
-        # s.ts = <deviations ts> reads exactly that cycle's pools. When
-        # there is no deviations row (no ts to anchor on), fall back to
-        # the old per-pool MAX(ts) pattern.
+        # s.ts = <deviations ts> reads exactly that cycle's pools.
+        # The anchor comes from the frozen `latest` map (loaded above
+        # via _load_venues_batched), never re-derived — see that
+        # function's docstring for why MAX(ts)-in-SQL would be wrong.
+        # When there is no deviations row (no ts to anchor on), fall
+        # back to the old per-pool MAX(ts) pattern (unchanged).
         cycle_ts = d.get("ts")
         if cycle_ts:
-            snaps = db_query(
-                "SELECT p.dex, s.price_usd, s.reserve_usd FROM pools p "
-                "JOIN snapshots s ON s.pool_id = p.pool_id "
-                "WHERE p.ticker_id = ? AND p.is_active = 1 "
-                "AND s.reserve_usd >= ? "
-                "AND s.ts = ?",
-                [tid, LIQ_MIN, cycle_ts])
+            snaps = venues_by_ticker.get(tid, [])
         else:
             snaps = db_query(
                 "SELECT p.dex, s.price_usd, s.reserve_usd FROM pools p "
@@ -1157,7 +1259,10 @@ def load_live_tickers(red_rows_by_issuer=None, now_utc=None):
         # it; a future-dated snapshot is not fresh (GG-15 pattern, same
         # as dev_stale above). perp_px None (ticker has no perp) is
         # never fresh — it simply has no perp leg, not a stale one.
-        _perp = perp_latest.get(tid) or {}
+        # RACE FIX 2026-11-14: _perp is anchored to the deviations
+        # cycle via _perp_at_or_before (see above) — never a snapshot
+        # newer than the dw it is measured against.
+        _perp = _perp_at_or_before(perp_by_ticker.get(tid) or [], cycle_ts)
         _perp_ts = _perp.get("ts")
         _perp_age = None
         if _perp_ts:

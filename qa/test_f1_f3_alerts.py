@@ -324,7 +324,14 @@ def fake_query(sql, args=None):
         return [{"age_hours": 6.0,
                  "last_update_ts": (REAL_NOW - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")}]
     if "FROM pools p" in sql:
-        return [{"dex": "raydium", "price_usd": 400.10, "reserve_usd": 3000000.0}]
+        # Fix #3 (2026-11-15): batched venue loads return rows for all
+        # anchored tickers (grouped by ticker_id); the MAX fallback
+        # returns rows for args[0] only.
+        if "IN (" in sql:
+            return [{"ticker_id": "TSLAx", "dex": "raydium",
+                     "price_usd": 400.10, "reserve_usd": 3000000.0}]
+        return [{"ticker_id": args[0] if args else None, "dex": "raydium",
+                 "price_usd": 400.10, "reserve_usd": 3000000.0}]
     raise AssertionError(f"unexpected query: {sql[:100]}")
 
 
@@ -375,7 +382,14 @@ def fake_query_strcomp(sql, args=None):
         return [{"age_hours": 6.0,
                  "last_update_ts": (REAL_NOW - timedelta(hours=6)).strftime("%Y-%m-%dT%H:%M:%SZ")}]
     if "FROM pools p" in sql:
-        return [{"dex": "raydium", "price_usd": 400.10, "reserve_usd": 3000000.0}]
+        # Fix #3 (2026-11-15): batched venue loads return rows for all
+        # anchored tickers (grouped by ticker_id); the MAX fallback
+        # returns rows for args[0] only.
+        if "IN (" in sql:
+            return [{"ticker_id": "TSLAx", "dex": "raydium",
+                     "price_usd": 400.10, "reserve_usd": 3000000.0}]
+        return [{"ticker_id": args[0] if args else None, "dex": "raydium",
+                 "price_usd": 400.10, "reserve_usd": 3000000.0}]
     raise AssertionError(f"unexpected query: {sql[:100]}")
 
 

@@ -88,11 +88,15 @@ def main():
             if "FROM pools p JOIN snapshots" in sql:
                 # 100/101/200 at $200k each (qualifying) + 50 at $10k
                 # (sub-$100k, must not move the median). Guard drops 200.
+                # Fix #3 (2026-11-15): batched loads return rows tagged
+                # with their ticker_id (bot.py groups by it); the
+                # fallback returns rows for args[0] only.
+                tag = "TSLAx" if "IN (" in sql else (args[0] if args else None)
                 return [
-                    {"dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0},
-                    {"dex": "raydium", "price_usd": 101.0, "reserve_usd": 200000.0},
-                    {"dex": "raydium", "price_usd": 200.0, "reserve_usd": 200000.0},
-                    {"dex": "orca", "price_usd": 50.0, "reserve_usd": 10000.0},
+                    {"ticker_id": tag, "dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0},
+                    {"ticker_id": tag, "dex": "raydium", "price_usd": 101.0, "reserve_usd": 200000.0},
+                    {"ticker_id": tag, "dex": "raydium", "price_usd": 200.0, "reserve_usd": 200000.0},
+                    {"ticker_id": tag, "dex": "orca", "price_usd": 50.0, "reserve_usd": 10000.0},
                 ]
             if "FROM perp_snapshots" in sql:
                 return []  # F1/F3 build 2026-11-13: no perp rows in this stub
@@ -167,7 +171,11 @@ def main():
             if "FROM pools p JOIN snapshots" in sql:
                 snap_args["args"] = args
                 snap_args["sql"] = sql
-                return [{"dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0}]
+                snap_args["n"] = snap_args.get("n", 0) + 1
+                # Fix #3 (2026-11-15): batched loads return rows tagged
+                # with their ticker_id; the fallback returns args[0].
+                tag = "TSLAx" if "IN (" in sql else (args[0] if args else None)
+                return [{"ticker_id": tag, "dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0}]
             if "FROM perp_snapshots" in sql:
                 return []  # F1/F3 build 2026-11-13: no perp rows in this stub
             raise AssertionError(f"unexpected SQL: {sql[:80]}")
@@ -184,6 +192,13 @@ def main():
         check("S-new-9 snapshot query binds the deviations cycle ts",
               _ts(5, now) in (snap_args.get("args") or []),
               f"snapshot args={snap_args.get('args')}")
+        # Fix #3 (2026-11-15): batched venue loads — ONE pools query
+        # per DISTINCT anchor ts (here 1 ticker, 1 ts -> exactly 1
+        # query), not one per ticker. The stub counted every pools
+        # query in snap_args["n"].
+        check("Fix #3 batched venue load issues 1 pools query (not N)",
+              snap_args.get("n") == 1,
+              f"pools queries={snap_args.get('n')}")
 
         # S-new-8b: stored age 96h with a 1h-old last_update stays 96h.
         def fake_query_por2(sql, args=None):

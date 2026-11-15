@@ -242,7 +242,10 @@ def main():
         if "por_feeds" in sql:
             return [{"age_hours": 6.0, "last_update_ts": por_ts}]
         if "JOIN snapshots" in sql:
-            return [{"dex": "raydium", "price_usd": 500.10,
+            # Fix #3 (2026-11-15): batched loads return rows tagged
+            # with their ticker_id; the MAX fallback returns args[0].
+            tag = "TSLAx" if "IN (" in sql else (args[0] if args else None)
+            return [{"ticker_id": tag, "dex": "raydium", "price_usd": 500.10,
                      "reserve_usd": 3000000.0}]
         if "FROM perp_snapshots" in sql:
             return []  # F1/F3 build 2026-11-13: no perp rows in this stub

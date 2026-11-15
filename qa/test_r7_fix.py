@@ -76,10 +76,30 @@ def main():
                      "next_open_at": None}]
         if "FROM por_feeds" in sql:
             return []
+        if "FROM perp_snapshots" in sql:
+            # Pre-existing gap (found 2026-11-15 while fixing #3): this
+            # stub never had a perp branch — the F1 build (13 Nov) added
+            # the perp query to load_live_tickers, so the M1 load raised
+            # "unexpected SQL" here even BEFORE fix #3 (verified via
+            # git stash on the pre-change code). No perp rows, like the
+            # other stubs.
+            return []
         if "FROM pools p JOIN snapshots" in sql:
             # Venues with a 10% spread — would fire if evaluated.
-            return [{"dex": "raydium", "price_usd": 100.0, "reserve_usd": 200000.0},
-                    {"dex": "orca", "price_usd": 110.0, "reserve_usd": 200000.0}]
+            # Fix #3 (2026-11-15): batched loads return rows for all
+            # anchored tickers (TSLAx, SPYx); the MAX fallback (NVDAx,
+            # no deviations row) returns rows for args[0] only.
+            if "IN (" in sql:
+                return [{"ticker_id": t, "dex": dex, "price_usd": px,
+                         "reserve_usd": 200000.0}
+                        for t in ("TSLAx", "SPYx")
+                        for dex, px in (("raydium", 100.0), ("orca", 110.0))]
+            return [{"ticker_id": args[0] if args else None,
+                     "dex": "raydium", "price_usd": 100.0,
+                     "reserve_usd": 200000.0},
+                    {"ticker_id": args[0] if args else None,
+                     "dex": "orca", "price_usd": 110.0,
+                     "reserve_usd": 200000.0}]
         raise AssertionError(f"unexpected SQL: {sql[:80]}")
 
     orig_query = bot.db_query
