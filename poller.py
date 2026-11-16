@@ -736,7 +736,10 @@ def monday_gap_predict(D, R, pools_used, depth_usd, spread_pct,
     calibration 25 (+5 per judged weekend, max 25). A missing spread
     scores 0 on that component (missing data lowers confidence — it is
     NOT renormalized away). Labels: <40 Rendah, 40-69 Sedang, >=70 Tinggi.
-    The 'eksperimental' label itself is a display concern, not returned."""
+    The 'eksperimental' label itself is a display concern, not returned.
+    Turso returns INTEGER columns as strings, so pools_used may arrive
+    as e.g. '2' — cast defensively here so every caller is safe."""
+    pools_used = int(pools_used) if pools_used is not None else None
     gap = round(max(-10.0, min(10.0, 0.6 * D + 0.4 * R)), 2)
     if (pools_used is not None and depth_usd is not None
             and pools_used >= 3 and depth_usd >= 1_000_000):
