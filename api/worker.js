@@ -1145,18 +1145,25 @@ export default {
     }
     try {
       if (url.pathname === "/api/latest") {
-        // Edge cache (60s, GET only): the poller refreshes the underlying
-        // data every 5 minutes, so a 60s-old snapshot is not meaningfully
-        // staler — and repeat loads skip the full Turso pipeline, which
-        // cost 1.3-1.9s per request (2026-10-27 baseline). X-Edge-Cache
-        // marks HIT/MISS for verification. Other routes stay uncached.
+        // Edge cache (300s, GET only): the poller refreshes the underlying
+        // data every 5 minutes, so a 300s-old snapshot is at most one
+        // poller cycle staler — and repeat loads skip the full Turso
+        // pipeline, which cost 1.3-1.9s per request (2026-10-27 baseline).
+        // X-Edge-Cache marks HIT/MISS for verification. Other routes stay
+        // uncached.
+        // 2026-11-26 Turso burn mitigation: TTL was 60s; one /api/latest
+        // MISS reads ~8.5K rows (venues 2h scans dominate) and continuous
+        // dashboard polling MISSes ~1/min, i.e. ~12M rows/day — the main
+        // burn behind the 26 Nov DANGER verdict (554M/month projection).
+        // 300s cuts MISSes ~5x (saves ~10M rows/day) at the cost of data
+        // at most one poller cycle older. Revert = back to max-age=60.
         if (request.method === "GET") {
           const cache = caches.default;
           const cached = await cache.match(request);
           if (cached) {
             // S1 (fix ronde 7): a HIT must NOT return the cached
             // meta.fresh/meta.stale verbatim — the verdict may have
-            // crossed the 15-min boundary inside the 60 s cache
+            // crossed the 15-min boundary inside the 300 s cache
             // window. Re-evaluate from the stored timestamps (no DB
             // read); the cached rows themselves stay as-is.
             const hitPayload = reevaluateFreshness(await cached.json());
@@ -1166,7 +1173,7 @@ export default {
           }
           const fresh = json(await loadLatest(env));
           const toCache = new Response(fresh.body, fresh);
-          toCache.headers.set("Cache-Control", "public, max-age=60");
+          toCache.headers.set("Cache-Control", "public, max-age=300");
           toCache.headers.set("X-Edge-Cache", "MISS");
           const put = cache.put(request, toCache.clone());
           if (ctx && ctx.waitUntil) ctx.waitUntil(put);
