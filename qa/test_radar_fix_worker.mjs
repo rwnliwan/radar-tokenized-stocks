@@ -149,7 +149,10 @@ function route(sql, args) {
     if (!KNOWN.has(args[0])) return mkResult([]);
     return mkResult([{ ticker_id: args[0], bucket: "2026-11-13T00:00:00Z", dev: 0.001 }]);
   }
-  if (sql.includes("FROM deviations WHERE ts >=")) {
+  // 2026-11-15 sparkline rewrite: the statement now carries
+  // INDEXED BY idx_deviations_ts between FROM and WHERE.
+  if (sql.includes("FROM deviations WHERE ts >=") ||
+      sql.includes("FROM deviations INDEXED BY idx_deviations_ts WHERE ts >=")) {
     return mkResult([{ ticker_id: "TSLAx", ts: T_FRESH, dev_vs_median_pct: 0.001 }]);
   }
   if (sql.includes("AS dev")) {
@@ -161,8 +164,29 @@ function route(sql, args) {
     if (sql.includes("LIMIT 1")) return mkResult([{ dev_vs_median_pct: 0.001 }]);
     return mkResult([{ ts: T_FRESH, dev_vs_median_pct: 0.001 }]);
   }
+  // 2026-11-15 health rewrite: loadHealthMeta now counts live pools
+  // via a pool-driven EXISTS probe (no COUNT DISTINCT) — same result
+  // columns (latest_ts/total/live/plc) as the old query.
+  // 2026-11-27 OPSI 1: the loadLatest venues-live count shares the
+  // EXISTS shape (per-pool scalar MAX instead of MAX(ts)), so the
+  // matcher accepts either MAX spelling.
+  if ((sql.includes("MAX(ts) FROM snapshots") || sql.includes("MAX(s2.ts) FROM snapshots")) && sql.includes("EXISTS (SELECT 1 FROM snapshots s")) {
+    return mkResult([{ total: 6, live: 6 }]);
+  }
   if (sql.includes("COUNT(DISTINCT")) {
     return mkResult([{ total: 6, live: 6 }]);
+  }
+  // 2026-11-27 OPSI 1: the loadLatest venues list now uses a chained
+  // CROSS JOIN (pools -> latest -> snapshots) — same result columns
+  // as the old per-ticker-latest join. (The old branch below stays
+  // for loadTicker stage 2, whose venue SQL is unchanged.)
+  if (sql.includes("CROSS JOIN snapshots s")) {
+    return mkResult([
+      { ticker_id: "TSLAx", dex: "raydium", price_usd: 100.0, reserve_usd: 200000 },
+      { ticker_id: "TSLAx", dex: "orca", price_usd: 101.0, reserve_usd: 200000 },
+      { ticker_id: "TSLAc", dex: "aerodrome", price_usd: 100.0, reserve_usd: 200000 },
+      { ticker_id: "NVDAc", dex: "aerodrome", price_usd: 100.0, reserve_usd: 200000 },
+    ]);
   }
   if (sql.includes("FROM pools p JOIN snapshots")) {
     return mkResult([

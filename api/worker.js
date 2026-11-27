@@ -324,16 +324,30 @@ async function loadLatest(env) {
       // venues and sometimes vanished from /api/latest entirely. The
       // 2026-10-30 read-burn premise ("all pools written in one batch
       // ts") never held for Tier 2, which the poller writes only on
-      // 5-minute marks. The derived table scans only the last 2 h
-      // via idx_snapshots_ts, grouped by ticker — bounded, not the
-      // old per-row correlated scan.
+      // 5-minute marks.
+      // 2026-11-27 OPSI 1 (Turso burn mitigation; Septian ACC 26 Nov
+      // 11:09 — rate still > 8K/min at the 27 Nov 09:56 daily check):
+      // the per-ticker latest-ts table is built from per-pool scalar
+      // MAX(ts) on idx_snapshots_pool_ts (one bounded seek per pool),
+      // NOT the 2h range scan of idx_snapshots_ts (~2,774 rows +
+      // probe multiplication), and the chained CROSS JOIN forces the
+      // loop order pools -> latest -> snapshots, so each pool seeks
+      // its snapshot by (pool_id, ts). A plain JOIN lets the planner
+      // drive from `latest` and probe idx_snapshots_ts (ts=?) once
+      // per ticker (~149 rows each); a single CROSS JOIN still
+      // full-scans snapshots — both measured on live EXPLAIN 27 Nov
+      // (review/explain_latest_venues_2026-11-27.py). Semantik SAMA:
+      // output byte-identical vs the old query on live data 27 Nov.
+      // Guard permanen: qa/check_latest_venues_query_plan.py.
       "SELECT p.ticker_id, p.dex, s.price_usd, s.reserve_usd " +
-        "FROM pools p JOIN snapshots s ON s.pool_id = p.pool_id " +
-        "JOIN (SELECT p2.ticker_id AS tid, MAX(s2.ts) AS mts " +
-        "FROM pools p2 JOIN snapshots s2 ON s2.pool_id = p2.pool_id " +
-        "WHERE s2.ts >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours') " +
-        "GROUP BY p2.ticker_id) latest " +
-        "ON latest.tid = p.ticker_id AND s.ts = latest.mts " +
+        "FROM pools p " +
+        "CROSS JOIN (SELECT p0.ticker_id AS tid, " +
+        "MAX((SELECT MAX(s2.ts) FROM snapshots s2 " +
+        "WHERE s2.pool_id = p0.pool_id " +
+        "AND s2.ts >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours'))) AS mts " +
+        "FROM pools p0 GROUP BY p0.ticker_id) latest " +
+        "ON latest.tid = p.ticker_id " +
+        "CROSS JOIN snapshots s ON s.pool_id = p.pool_id AND s.ts = latest.mts " +
         "WHERE p.is_active = 1 " +
         "ORDER BY s.reserve_usd DESC",
     ],
@@ -343,19 +357,42 @@ async function loadLatest(env) {
       // off-minutes because Tier 2 pools had no snapshot at that
       // minute. A pool counts as live when it has a snapshot at its
       // own ticker's latest ts within the last 2 h.
+      // 2026-11-27 OPSI 1 (same rewrite as the venues list above):
+      // COUNT driven from pools + EXISTS probe per pool on
+      // idx_snapshots_pool_ts; the per-ticker latest-ts table uses
+      // per-pool scalar MAX on the same index — exactly the
+      // loadHealthMeta shape (fix #2, 2026-11-15). Semantik identik
+      // (total/live byte-identical vs old on live data 27 Nov).
       "SELECT (SELECT COUNT(*) FROM pools WHERE is_active = 1) AS total, " +
-        "COUNT(DISTINCT s.pool_id) AS live FROM snapshots s " +
-        "JOIN pools p ON p.pool_id = s.pool_id " +
-        "JOIN (SELECT p2.ticker_id AS tid, MAX(s2.ts) AS mts " +
-        "FROM pools p2 JOIN snapshots s2 ON s2.pool_id = p2.pool_id " +
-        "WHERE s2.ts >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours') " +
-        "GROUP BY p2.ticker_id) latest " +
-        "ON latest.tid = p.ticker_id AND s.ts = latest.mts " +
-        "WHERE p.is_active = 1",
+        "COUNT(*) AS live FROM pools p " +
+        "JOIN (SELECT p0.ticker_id AS tid, " +
+        "MAX((SELECT MAX(s2.ts) FROM snapshots s2 " +
+        "WHERE s2.pool_id = p0.pool_id " +
+        "AND s2.ts >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours'))) AS mts " +
+        "FROM pools p0 GROUP BY p0.ticker_id) latest " +
+        "ON latest.tid = p.ticker_id " +
+        "WHERE p.is_active = 1 " +
+        "AND EXISTS (SELECT 1 FROM snapshots s " +
+        "WHERE s.pool_id = p.pool_id AND s.ts = latest.mts)",
     ],
     ["SELECT cycle_ts, cycles_ok FROM poller_health ORDER BY id DESC LIMIT 12"],
     [
+      // 2026-11-15 sparkline read fix: the bare query planned as a
+      // FULL scan of idx_deviations_ticker_ts — ORDER BY ticker_id,
+      // ts matches that index, so the planner skipped the 1h range
+      // seek on idx_deviations_ts and read the whole index (~109K
+      // entries, growing ~13K/day) to return ~321 rows. Dashboard
+      // "This month": 999 exec / 35.15M rows (~35K/run). INDEXED BY
+      // forces the bounded 1h range seek (~473 rows + temp B-tree
+      // sort for the ORDER BY). Values and ORDER BY unchanged — the
+      // consumer takes series.slice(-12) and last-minus-first, so
+      // ts-ASCENDING order per ticker is load-bearing. See
+      // review/FIX-SPARKLINE-READS-QA.md. The index is permanent
+      // (schema.sql + migrations/2026-11-13-radar-fix.sql); if it is
+      // ever dropped this statement fails loudly instead of silently
+      // scanning — qa/check_sparkline_query_plan.py pins the plan.
       "SELECT ticker_id, ts, dev_vs_median_pct FROM deviations " +
+        "INDEXED BY idx_deviations_ts " +
         "WHERE ts >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-1 hour') " +
         "AND dev_vs_median_pct IS NOT NULL " +
         "ORDER BY ticker_id, ts",
@@ -500,12 +537,28 @@ async function loadLatest(env) {
 }
 
 async function loadHealthMeta(env) {
-  // 2026-11-04 read-burn fix: /api/health (dipoll UptimeRobot tiap ~5 mnt)
-  // dulu memanggil loadLatest() penuh (~40K reads: scan 1 jam deviations
-  // 39K baris index). Health cuma butuh sinyal freshness -> satu pipeline
-  // murah (~200 reads). Bentuk JSON response TIDAK berubah — kecuali
-  // penambahan field kontrak freshness (M4, 2026-11-08): cycles_ok,
-  // failed_streak, last_success_ts, stale (lihat healthSummary).
+  // /api/health (dipoll UptimeRobot tiap ~5 mnt). Bentuk JSON response
+  // TIDAK berubah — kecuali penambahan field kontrak freshness (M4,
+  // 2026-11-08): cycles_ok, failed_streak, last_success_ts, stale
+  // (lihat healthSummary). 2026-11-04: dulu memanggil loadLatest()
+  // penuh (~40K reads: scan 1 jam deviations 39K baris index).
+  //
+  // READ COST — ukur, jangan tebak (pelajaran 2026-11-15): klaim lama
+  // di komentar ini, "~200 reads", SALAH. Dashboard Top Queries
+  // (Yesterday 14 Nov 2026) mengukur query health lama 23,14K
+  // rows/run (6,55M baris / 283 eksekusi) — penyebabnya join
+  // `snapshots s` yang hanya dibatasi s.ts = latest.mts: tiap nilai
+  // ts memindai semua pool pada menit itu (~114 baris x ~44 ticker)
+  // + satu probe pools per baris. Rewrite 2026-11-15 (fix #2):
+  // hitungan `live` digerakkan dari pools — tiap pool satu EXISTS
+  // probe pada idx_snapshots_pool_ts (pool_id = ? AND ts = ?), dan
+  // tabel turunan per-ticker latest-ts dihitung dari MAX skalar per
+  // pool pada indeks yang sama (bukan range scan 2 jam). Semantik
+  // SAMA (nilai live/total/latest_ts/plc terverifikasi identik vs
+  // query lama pada data live 15 Nov 2026); estimasi dari plan
+  // ~1K rows/run — angka ukur pasca-deploy ada di
+  // review/FIX-HEALTH-READS-QA.md. Guard permanen:
+  // qa/check_health_query_plan.py.
   const [r, hR] = await pipeline(env, [
     [
       "SELECT (SELECT MAX(ts) FROM snapshots) AS latest_ts, " +
@@ -513,14 +566,21 @@ async function loadHealthMeta(env) {
         // P2-M2 (fix ronde 8): per-ticker anchor, as in loadLatest —
         // the old COUNT at the single global MAX(ts) dipped on
         // off-minutes when Tier 2 pools had no snapshot at that minute.
-        "(SELECT COUNT(DISTINCT s.pool_id) FROM snapshots s " +
-        "JOIN pools p ON p.pool_id = s.pool_id " +
-        "JOIN (SELECT p2.ticker_id AS tid, MAX(s2.ts) AS mts " +
-        "FROM pools p2 JOIN snapshots s2 ON s2.pool_id = p2.pool_id " +
-        "WHERE s2.ts >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours') " +
-        "GROUP BY p2.ticker_id) latest " +
-        "ON latest.tid = p.ticker_id AND s.ts = latest.mts " +
-        "WHERE p.is_active = 1) AS live, " +
+        // 2026-11-15 rewrite: COUNT digerakkan dari pools (satu baris
+        // per pool) + EXISTS probe per pool pada idx_snapshots_pool_ts;
+        // tabel turunan latest-ts memakai MAX skalar per pool pada
+        // indeks yang sama. Semantik identik dengan COUNT(DISTINCT)
+        // lama (nilai terverifikasi sama di data live 15 Nov 2026).
+        "(SELECT COUNT(*) FROM pools p " +
+        "JOIN (SELECT p0.ticker_id AS tid, " +
+        "MAX((SELECT MAX(s2.ts) FROM snapshots s2 " +
+        "WHERE s2.pool_id = p0.pool_id " +
+        "AND s2.ts >= strftime('%Y-%m-%dT%H:%M:%SZ','now','-2 hours'))) AS mts " +
+        "FROM pools p0 GROUP BY p0.ticker_id) latest " +
+        "ON latest.tid = p.ticker_id " +
+        "WHERE p.is_active = 1 " +
+        "AND EXISTS (SELECT 1 FROM snapshots s " +
+        "WHERE s.pool_id = p.pool_id AND s.ts = latest.mts)) AS live, " +
         "(SELECT cycle_ts FROM poller_health ORDER BY id DESC LIMIT 1) AS plc",
     ],
     ["SELECT cycle_ts, cycles_ok FROM poller_health ORDER BY id DESC LIMIT 12"],
