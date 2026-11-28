@@ -141,6 +141,65 @@ function firstPerTicker(devRows) {
   return latest;
 }
 
+// 2026-11-28 OPSI 2 (Turso burn mitigation; Septian ACC "mitigasi
+// segera" 28 Nov 10:00): the edge cache (caches.default) is PER-COLO,
+// and /api/latest requests arrive spread across many colos — each colo
+// MISSES ~1x per TTL, so the full ~2.7K-row loadLatest pipeline ran
+// ~6-7x/min even though the data only changes every 5 min (poller
+// cycle). The shared DB cache below is ONE row in Turso
+// (latest_cache), read by point lookup (~1 row) on every edge MISS and
+// recomputed at most once per TTL GLOBALLY. Expected read cost after
+// this: ~1 row/request + ~2.7K rows per 5 min globally (~550/min total
+// vs ~20K/min before). The Worker stays effectively read-only for
+// product data — this is the single narrow exception: one cache row,
+// written only when the cached payload is stale. Any failure of the
+// cache read/write falls back to the direct loadLatest path, so the
+// endpoint can never break because of the cache. Table created
+// 28 Nov 2026 via turso_client (CREATE TABLE IF NOT EXISTS
+// latest_cache); a DB without the table behaves exactly as before.
+const DB_CACHE_TTL_MS = 300000; // 300 s, same as the edge-cache TTL
+const DB_CACHE_KEY = "latest";
+
+async function readLatestCache(env) {
+  // Returns the cached payload object, or null when missing, stale,
+  // unparseable, or shaped wrong (all mean "recompute").
+  const [res] = await pipeline(env, [
+    [
+      "SELECT payload, updated_at FROM latest_cache WHERE key = ?",
+      [DB_CACHE_KEY],
+    ],
+  ]);
+  const rows = rowsOf(res);
+  if (!rows.length) return null;
+  const updatedAtMs = Date.parse(rows[0].updated_at);
+  if (!Number.isFinite(updatedAtMs)) return null;
+  if (Date.now() - updatedAtMs >= DB_CACHE_TTL_MS) return null;
+  let payload;
+  try {
+    payload = JSON.parse(rows[0].payload);
+  } catch {
+    return null;
+  }
+  if (!payload || typeof payload !== "object" || !Array.isArray(payload.tickers))
+    return null;
+  return payload;
+}
+
+async function writeLatestCache(env, payload) {
+  // Best-effort: never throws to the caller — a cache-write failure
+  // must never fail the request; the next MISS simply recomputes.
+  try {
+    await pipeline(env, [
+      [
+        "INSERT OR REPLACE INTO latest_cache (key, payload, updated_at) VALUES (?, ?, ?)",
+        [DB_CACHE_KEY, JSON.stringify(payload), new Date().toISOString()],
+      ],
+    ]);
+  } catch {
+    // ignore
+  }
+}
+
 // Price-sanity guard — the SAME rule as the poller guard, bot.py
 // guarded_venues and qa_harness.py: with >=3 venues, drop prices
 // deviating >25% from the cross-venue median; <3 venues = no consensus,
@@ -1231,13 +1290,38 @@ export default {
             hit.headers.set("X-Edge-Cache", "HIT");
             return hit;
           }
-          const fresh = json(await loadLatest(env));
+          // OPSI 2 (28 Nov 2026): shared DB cache — one point lookup
+          // (~1 row) instead of the full ~2.7K-row pipeline on every
+          // edge MISS. A stale/missing/erroring cache falls through
+          // to the direct loadLatest path below, unchanged.
+          let cachedPayload = null;
+          try {
+            cachedPayload = await readLatestCache(env);
+          } catch {
+            cachedPayload = null;
+          }
+          if (cachedPayload) {
+            const res = json(reevaluateFreshness(cachedPayload));
+            res.headers.set("Cache-Control", "public, max-age=300");
+            res.headers.set("X-Edge-Cache", "DB-HIT");
+            const putDbHit = cache.put(request, res.clone());
+            if (ctx && ctx.waitUntil) ctx.waitUntil(putDbHit);
+            else await putDbHit;
+            return res;
+          }
+          const data = await loadLatest(env);
+          const fresh = json(data);
           const toCache = new Response(fresh.body, fresh);
           toCache.headers.set("Cache-Control", "public, max-age=300");
-          toCache.headers.set("X-Edge-Cache", "MISS");
+          toCache.headers.set("X-Edge-Cache", "DB-MISS");
           const put = cache.put(request, toCache.clone());
           if (ctx && ctx.waitUntil) ctx.waitUntil(put);
           else await put;
+          // Populate the shared DB cache for the other colos
+          // (best-effort; a failure here never fails the request).
+          const putDb = writeLatestCache(env, data);
+          if (ctx && ctx.waitUntil) ctx.waitUntil(putDb);
+          else await putDb;
           return toCache;
         }
         return json(await loadLatest(env));
