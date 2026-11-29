@@ -288,6 +288,15 @@ def get_spark_data(hours):
     7 days). For sub-day windows (the v3.2 1h option) hourly buckets
     would collapse to a single point, so hours < 24 reads per-cycle
     rows instead (~12 cycles/ticker for 1h — still bounded).
+
+    OPSI 3 (29 Nov 2026): the >=24h branch MUST say INDEXED BY
+    idx_deviations_ts. Without it the planner picks
+    idx_deviations_ticker_ts for the GROUP BY and SCANs the whole
+    deviations index (~456K rows/execution, measured 29 Nov: a single
+    7d call flushed +442K rows) instead of seeking the ts range
+    (~88K rows for 7d, ~12K for 24h). Same pattern as the Worker
+    sparkline fix (15 Nov). The hint changes only the access path,
+    never the result.
     """
     cutoff = (datetime.now(timezone.utc)
               - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -295,6 +304,7 @@ def get_spark_data(hours):
         rows = query(
             "SELECT ticker_id, strftime('%Y-%m-%dT%H:00:00Z', ts) AS bucket, "
             "AVG(dev_vs_median_pct) AS dev FROM deviations "
+            "INDEXED BY idx_deviations_ts "
             "WHERE ts >= ? AND dev_vs_median_pct IS NOT NULL "
             "GROUP BY ticker_id, bucket ORDER BY bucket ASC",
             [cutoff],
@@ -421,13 +431,25 @@ def get_all_venues_latest():
     """Latest snapshot per active pool, all tickers, ONE query.
 
     The v3.2 master table needs a venue-best price + spread per ticker;
-    one grouped read beats 13 per-ticker reads (same cache TTL)."""
+    one grouped read beats 13 per-ticker reads (same cache TTL).
+
+    OPSI 3 (29 Nov 2026): the old shape (pools JOIN snapshots with a
+    correlated MAX(ts) in WHERE) made the planner SCAN the whole
+    snapshots table (~1.5M rows/execution, EXPLAIN 29 Nov) instead of
+    seeking per pool. Rewritten to the Worker OPSI-1 pattern: a
+    per-pool scalar MAX in a derived table + CROSS JOIN, so the
+    planner MUST drive from pools and seek (pool_id, ts) per pool
+    (~450 index probes total). Same rows as the old query, verified
+    byte-identical on live data before deploy (see
+    opsi3-dashboard-2026-11-29.md)."""
     rows = query(
         "SELECT p.ticker_id, p.dex, p.chain, s.price_usd, s.reserve_usd "
-        "FROM pools p JOIN snapshots s ON s.pool_id = p.pool_id "
+        "FROM pools p "
+        "CROSS JOIN (SELECT p0.pool_id AS pid, "
+        "(SELECT MAX(s2.ts) FROM snapshots s2 WHERE s2.pool_id = p0.pool_id) AS mts "
+        "FROM pools p0) latest ON latest.pid = p.pool_id "
+        "CROSS JOIN snapshots s ON s.pool_id = p.pool_id AND s.ts = latest.mts "
         "WHERE p.is_active = 1 "
-        "AND s.ts = (SELECT MAX(ts) FROM snapshots s2 "
-        "WHERE s2.pool_id = p.pool_id) "
         "ORDER BY s.reserve_usd DESC"
     )
     out = {}
